@@ -13,6 +13,7 @@ Een lichte Docker-container die realtime OV-vertrektijden van **OVapi** (v0.ovap
 - 🛡️ Fair use: pollinterval minimaal 60 s + identificerende User-Agent
 - 💾 Bij een OVapi-storing wordt de laatste goede data geserveerd (`stale: true`)
 - 🐢 Tijdens een storing verdubbelt het pollinterval per mislukte poging (maximaal 15 minuten) en staat alleen bij de eerste fout een traceback in de log
+- 🚀 Na een (her)start wordt een mislukte eerste poll binnen 15 s opnieuw geprobeerd (max. 8×), zodat de container na een redeploy niet onnodig `unhealthy` wordt
 - 🏠 Kant-en-klare Home Assistant REST-sensor en Lovelace-kaart
 - 🐳 Docker Compose / Portainer ondersteuning
 

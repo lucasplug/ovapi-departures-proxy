@@ -52,3 +52,17 @@ def test_only_first_failure_logs_traceback(caplog):
     with_traceback = [r for r in caplog.records if r.exc_info]
     assert len(with_traceback) == 1
     assert len(caplog.records) == 3
+
+
+def test_fast_retry_before_first_successful_poll():
+    from app.poller import STARTUP_RETRY_ATTEMPTS, STARTUP_RETRY_SECONDS
+
+    settings = _settings(180)
+    # No data yet: retry quickly for a limited number of attempts...
+    assert next_delay(settings, 1, has_data=False) == STARTUP_RETRY_SECONDS
+    assert next_delay(settings, STARTUP_RETRY_ATTEMPTS, has_data=False) == STARTUP_RETRY_SECONDS
+    # ...then fall back to the normal fair-use backoff.
+    assert next_delay(settings, STARTUP_RETRY_ATTEMPTS + 1, has_data=False) == 180
+    assert next_delay(settings, STARTUP_RETRY_ATTEMPTS + 2, has_data=False) == 360
+    # With cached data a failure uses the normal interval.
+    assert next_delay(settings, 1, has_data=True) == 180

@@ -24,6 +24,11 @@ logger = logging.getLogger(__name__)
 
 REQUEST_TIMEOUT_SECONDS = 15
 MAX_BACKOFF_SECONDS = 900
+# Before the first successful poll (e.g. right after a redeploy, when the
+# container network may not be up yet) retry quickly a few times, so /ready
+# and the Docker healthcheck do not report unhealthy for a full interval.
+STARTUP_RETRY_SECONDS = 15
+STARTUP_RETRY_ATTEMPTS = 8
 
 
 @dataclass
@@ -83,9 +88,14 @@ async def poll_once(client: httpx.AsyncClient, settings: Settings, cache: Depart
     logger.info("OVapi poll ok: %d passes at %s", len(passes), stop_name)
 
 
-def next_delay(settings: Settings, consecutive_failures: int) -> int:
+def next_delay(settings: Settings, consecutive_failures: int, has_data: bool = True) -> int:
     """Seconds until the next poll: the configured interval, doubled per
     consecutive failure so an OVapi outage is not hammered (fair use)."""
+    if not has_data and consecutive_failures > 0:
+        if consecutive_failures <= STARTUP_RETRY_ATTEMPTS:
+            return min(STARTUP_RETRY_SECONDS, settings.poll_interval_seconds)
+        # Then continue with the normal backoff, starting at the interval.
+        consecutive_failures -= STARTUP_RETRY_ATTEMPTS
     if consecutive_failures <= 0:
         return settings.poll_interval_seconds
     backoff = settings.poll_interval_seconds * 2 ** min(consecutive_failures - 1, 10)
@@ -101,4 +111,4 @@ async def poll_loop(client: httpx.AsyncClient, settings: Settings, cache: Depart
     )
     while True:
         await poll_once(client, settings, cache)
-        await asyncio.sleep(next_delay(settings, cache.consecutive_failures))
+        await asyncio.sleep(next_delay(settings, cache.consecutive_failures, cache.has_data))
