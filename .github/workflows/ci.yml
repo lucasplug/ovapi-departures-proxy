@@ -27,7 +27,8 @@ jobs:
           docker compose -f docker-compose.dev.yml config
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          # Keep in sync with the Python version in the Dockerfile.
+          python-version: "3.15"
       - run: pip install -r requirements-dev.txt
       - run: pytest -v
 
