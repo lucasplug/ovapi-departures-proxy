@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 import httpx
 
 from .config import Settings
-from .ovapi import OVAPI_TZ, Pass, parse_tpc_response
+from .ovapi import OVAPI_TZ, Pass, parse_tpc_stops
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +35,11 @@ STARTUP_RETRY_ATTEMPTS = 8
 class DepartureCache:
     """Last successfully fetched & parsed OVapi data."""
 
+    # Name of the first configured stop (backwards compatible single-stop view).
     stop_name: str | None = None
+    # Passes of all configured stops; Pass.tpc says which stop each belongs to.
     passes: list[Pass] = field(default_factory=list)
+    stop_names: dict[str, str | None] = field(default_factory=dict)
     updated: datetime | None = None
     consecutive_failures: int = 0
     has_data: bool = False
@@ -62,7 +65,7 @@ async def poll_once(client: httpx.AsyncClient, settings: Settings, cache: Depart
         response = await client.get(url)
         response.raise_for_status()
         fetched_at = datetime.now(OVAPI_TZ)
-        stop_name, passes = parse_tpc_response(response.json(), reference=fetched_at)
+        stops = parse_tpc_stops(response.json(), reference=fetched_at)
     except Exception as exc:
         cache.consecutive_failures += 1
         cache.last_error = f"{type(exc).__name__}: {exc}"
@@ -79,13 +82,27 @@ async def poll_once(client: httpx.AsyncClient, settings: Settings, cache: Depart
     if cache.consecutive_failures:
         logger.info("OVapi reachable again after %d failed polls", cache.consecutive_failures)
 
-    cache.stop_name = stop_name or cache.stop_name
+    configured = settings.stops
+    missing = [tpc for tpc in configured if tpc not in stops]
+    if missing:
+        logger.warning("OVapi returned no data for TPC %s", ",".join(missing))
+
+    passes = [p for _, stop_passes in stops.values() for p in stop_passes]
+    for tpc, (name, _) in stops.items():
+        if name or tpc not in cache.stop_names:
+            cache.stop_names[tpc] = name
+    first = configured[0] if configured else next(iter(stops))
+    cache.stop_name = cache.stop_names.get(first) or cache.stop_name
     cache.passes = passes
     cache.updated = fetched_at
     cache.consecutive_failures = 0
     cache.has_data = True
     cache.last_error = None
-    logger.info("OVapi poll ok: %d passes at %s", len(passes), stop_name)
+    logger.info(
+        "OVapi poll ok: %d passes at %s",
+        len(passes),
+        ", ".join(name or tpc for tpc, name in cache.stop_names.items()),
+    )
 
 
 def next_delay(settings: Settings, consecutive_failures: int, has_data: bool = True) -> int:

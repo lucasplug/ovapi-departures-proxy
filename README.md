@@ -14,6 +14,11 @@ Een lichte Docker-container die realtime OV-vertrektijden van **OVapi** (v0.ovap
 - 💾 Bij een OVapi-storing wordt de laatste goede data geserveerd (`stale: true`)
 - 🐢 Tijdens een storing verdubbelt het pollinterval per mislukte poging (maximaal 15 minuten) en staat alleen bij de eerste fout een traceback in de log
 - 🚀 Na een (her)start wordt een mislukte eerste poll binnen 15 s opnieuw geprobeerd (max. 8×), zodat de container na een redeploy niet onnodig `unhealthy` wordt
+- 🚶 Looptijd naar de halte (`WALK_MINUTES`): per vertrek `leave_in_minutes` en `reachable`
+- ❌ Uitgevallen ritten apart zichtbaar in `cancelled` (de `departures`-lijst blijft alleen ritten die rijden)
+- 🚏 Meerdere haltes/richtingen in één OVapi-request (`OVAPI_TPC=54460130,54460131`)
+- ℹ️ `empty_reason` legt uit waarom er geen vertrekken zijn
+- 📡 Optioneel MQTT-push met Home Assistant MQTT Discovery (sensoren verschijnen vanzelf)
 - 🏠 Kant-en-klare Home Assistant REST-sensor en Lovelace-kaart
 - 🐳 Docker Compose / Portainer ondersteuning
 
@@ -70,7 +75,8 @@ Alle configuratie gaat via environment variables; intervallen zijn in **seconden
 
 | Variabele | Omschrijving | Standaard |
 |------------|--------------|-----------|
-| `OVAPI_TPC` | TimingPointCode van je halte-richting | *(verplicht)* |
+| `OVAPI_TPC` | TimingPointCode van je halte-richting; meerdere comma-separated (één OVapi-request voor allemaal) | *(verplicht)* |
+| `WALK_MINUTES` | Looptijd naar de halte in minuten (0–120); voegt `leave_in_minutes` en `reachable` toe | `0` *(uit)* |
 | `POLL_INTERVAL_SECONDS` | Pollinterval richting OVapi; minimum 60 (lager wordt geclampt). Bij aanhoudende fouten loopt dit op tot maximaal 15 minuten | `180` |
 | `USER_AGENT` | Identificerende User-Agent richting OVapi | projectnaam + repo-URL |
 | `PORT` | Interne poort van de HTTP-API in de container | `8000` |
@@ -79,6 +85,22 @@ Alle configuratie gaat via environment variables; intervallen zijn in **seconden
 | `LIMIT` | Maximum aantal vertrekken (bv. `4`) | `0` *(onbeperkt)* |
 | `TZ` | Tijdzone van de container (parsing is sowieso Europe/Amsterdam) | `Europe/Amsterdam` |
 | `OVAPI_BASE_URL` | Basis-URL van OVapi (zie noot hieronder) | `http://v0.ovapi.nl` |
+
+### MQTT (optioneel)
+
+MQTT staat uit zolang `MQTT_HOST` leeg is; de HTTP-API werkt altijd.
+
+| Variabele | Omschrijving | Standaard |
+|------------|--------------|-----------|
+| `MQTT_HOST` | Hostname/IP van de MQTT-broker; zet dit om MQTT-push aan te zetten | *(leeg = uit)* |
+| `MQTT_PORT` | Poort van de broker | `1883` |
+| `MQTT_USER` / `MQTT_PASSWORD` | Inloggegevens van de broker | *(leeg)* |
+| `MQTT_TOPIC_BASE` | Basis-topic | `ovapi` |
+| `MQTT_PUBLISH_INTERVAL_SECONDS` | Hoe vaak de status opnieuw gepubliceerd wordt (minimaal 15) | `60` |
+| `HA_DISCOVERY` | Home Assistant MQTT Discovery-configs publiceren | `true` |
+| `HA_DISCOVERY_PREFIX` | Discovery-prefix van Home Assistant | `homeassistant` |
+
+Dit gaat **niet** extra naar OVapi: er wordt alleen vanuit de cache gepubliceerd (minutes_until loopt dus elke minuut mee).
 
 > **Waarom HTTP en geen HTTPS?** `v0.ovapi.nl` serveert een TLS-certificaat dat alleen voor `de.ovapi.nl` is uitgegeven, waardoor HTTPS-certificaatvalidatie faalt (geverifieerd juli 2026). De data is openbare reisinformatie; vrijwel alle OVapi-integraties gebruiken daarom HTTP. Mocht OVapi dit ooit fixen, zet dan `OVAPI_BASE_URL=https://v0.ovapi.nl`.
 >
@@ -90,7 +112,7 @@ Alle configuratie gaat via environment variables; intervallen zijn in **seconden
 
 ### `GET /departures`
 
-Query-parameters (optioneel): `?line=385` (overschrijft `LINE_FILTER`) en `?limit=4` (overschrijft `LIMIT`).
+Query-parameters (optioneel): `?line=385` (overschrijft `LINE_FILTER`), `?limit=4` (overschrijft `LIMIT`), `?walk=6` (overschrijft `WALK_MINUTES`) en `?stop=54460131` (alleen deze halte, als `OVAPI_TPC` er meerdere bevat; een onbekende halte geeft `404`).
 
 Het antwoord is bewust een **object** met top-level keys (geen kale array), zodat Home Assistant er met `json_attributes` attributen uit kan lezen:
 
@@ -108,13 +130,36 @@ Het antwoord is bewust een **object** met top-level keys (geen kale array), zoda
       "planned": "2026-07-12T16:58:00+02:00",
       "expected": "2026-07-12T16:59:30+02:00",
       "delay_minutes": 2,
-      "minutes_until": 9
+      "minutes_until": 9,
+      "stop": "54460130",
+      "stop_name": "Katwijk, Gemeentehuis"
     }
-  ]
+  ],
+  "cancelled": [
+    {
+      "line": "385",
+      "destination": "Den Haag CS",
+      "planned": "2026-07-12T17:28:00+02:00",
+      "stop": "54460130"
+    }
+  ],
+  "empty_reason": null
 }
 ```
 
-Een lege `departures`-lijst (bv. 's nachts) is een geldige respons, geen fout. `stale: true` betekent: de laatste OVapi-poll mislukte, dit is de laatst bekende goede data. Met `age_seconds` (leeftijd van de cache) zie je het verschil tussen één mislukte poll en data die al uren oud is.
+Met `WALK_MINUTES` (of `?walk=`) krijgt elk vertrek ook `leave_in_minutes` (over hoeveel minuten je de deur uit moet; negatief = te laat) en `reachable` (`true` als je hem lopend nog haalt), en staat `walk_minutes` in het antwoord.
+
+`cancelled` bevat komende ritten die OVapi als uitgevallen meldt. Die staan bewust **niet** in `departures`, zodat `departures[0]` altijd de eerstvolgende bus is die echt rijdt.
+
+Een lege `departures`-lijst (bv. 's nachts) is een geldige respons, geen fout. `empty_reason` zegt dan waarom: `no_data` (nog geen enkele OVapi-respons), `stale` (OVapi faalt nu, data kan verouderd zijn) of `no_upcoming_departures` (OVapi meldt niets). Let op: OVapi kijkt maar ongeveer 1–1,5 uur vooruit, dus `no_upcoming_departures` betekent niet betrouwbaar dat er vandaag niets meer rijdt. `stale: true` betekent: de laatste OVapi-poll mislukte, dit is de laatst bekende goede data. Met `age_seconds` (leeftijd van de cache) zie je het verschil tussen één mislukte poll en data die al uren oud is.
+
+### `GET /stops`
+
+De geconfigureerde haltes met hun naam (zodra OVapi die heeft gemeld):
+
+```json
+{"stops": [{"tpc": "54460130", "stop_name": "Katwijk, Gemeentehuis"}]}
+```
 
 ### `GET /health`
 
@@ -153,6 +198,10 @@ sensor:
       - stale
       - updated
 ```
+
+### MQTT Discovery (alternatief voor de REST-sensor)
+
+Met `MQTT_HOST` ingesteld en de MQTT-integratie actief in Home Assistant verschijnt per halte automatisch een apparaat **OV <haltenaam>** met de sensoren *Volgende vertrek* (tijdstempel), *Minuten tot vertrek*, *Volgende lijn* en *Vertraging*. De volledige status (alle vertrekken, `cancelled`, `empty_reason`) staat retained op `ovapi/<tpc>/state` en als attributen op de sensoren. `ovapi/status` is `online`/`offline` (met Last Will), zodat de sensoren `unavailable` worden als de proxy wegvalt.
 
 ### Lovelace-kaart (markdown, geen custom card nodig)
 

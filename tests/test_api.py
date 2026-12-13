@@ -56,10 +56,12 @@ def _load_cache_from_fixture(client: TestClient) -> None:
             planned=(p.planned.astimezone(timezone.utc) + offset).astimezone(OVAPI_TZ),
             expected=(p.expected.astimezone(timezone.utc) + offset).astimezone(OVAPI_TZ),
             status=p.status,
+            tpc=p.tpc,
         )
         for p in passes
     ]
     cache.stop_name = stop_name
+    cache.stop_names = {"54460131": stop_name}
     cache.updated = datetime.now(OVAPI_TZ)
     cache.consecutive_failures = 0
     cache.has_data = True
@@ -71,6 +73,7 @@ def test_departures_before_first_successful_poll(client):
     assert body["stale"] is True
     assert body["updated"] is None
     assert body["departures"] == []  # empty list is a valid response, not an error
+    assert body["empty_reason"] == "no_data"
 
 
 def test_departures_shape_and_env_filtering(client):
@@ -79,7 +82,10 @@ def test_departures_shape_and_env_filtering(client):
     assert response.status_code == 200
     body = response.json()
 
-    assert set(body) == {"stop_name", "updated", "age_seconds", "stale", "departures"}
+    assert set(body) == {
+        "stop_name", "updated", "age_seconds", "stale", "departures", "cancelled", "empty_reason"
+    }
+    assert body["empty_reason"] is None
     assert body["age_seconds"] >= 0
     assert body["stop_name"] == "Katwijk, Gemeentehuis"
     assert body["stale"] is False
@@ -121,3 +127,24 @@ def test_readiness_requires_first_successful_poll(client):
     body = response.json()
     assert body["status"] == "ready"
     assert body["last_update"] is not None
+
+
+def test_walk_query_param(client):
+    _load_cache_from_fixture(client)
+    body = client.get("/departures", params={"walk": 10}).json()
+    assert body["walk_minutes"] == 10
+    for d in body["departures"]:
+        assert d["leave_in_minutes"] == d["minutes_until"] - 10
+        assert d["reachable"] is (d["minutes_until"] >= 10)
+    assert client.get("/departures", params={"walk": 500}).status_code == 422
+
+
+def test_stops_endpoint_and_unknown_stop(client):
+    _load_cache_from_fixture(client)
+    assert client.get("/stops").json() == {
+        "stops": [{"tpc": "54460131", "stop_name": "Katwijk, Gemeentehuis"}]
+    }
+    assert client.get("/departures", params={"stop": "123"}).status_code == 404
+    body = client.get("/departures", params={"stop": "54460131"}).json()
+    assert body["stop"] == "54460131"
+    assert body["departures"]

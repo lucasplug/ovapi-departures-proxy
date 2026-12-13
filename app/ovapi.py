@@ -16,8 +16,10 @@ from zoneinfo import ZoneInfo
 OVAPI_TZ = ZoneInfo("Europe/Amsterdam")
 UTC = timezone.utc
 
-# Passes in these states are gone or not coming; never show them.
-_SKIPPED_STATUSES = frozenset({"PASSED", "CANCEL", "CANCELLED"})
+# Passes in these states are gone or not coming; never show them as a
+# departure. Cancelled trips are reported separately (see build_cancelled).
+_CANCELLED_STATUSES = frozenset({"CANCEL", "CANCELLED"})
+_SKIPPED_STATUSES = frozenset({"PASSED"}) | _CANCELLED_STATUSES
 _AMBIGUOUS_TIME_GRACE_SECONDS = 15 * 60
 
 
@@ -31,6 +33,9 @@ class Pass:
     planned: datetime
     expected: datetime
     status: str
+    # TimingPointCode of the stop this pass belongs to (several stops can be
+    # polled in one request).
+    tpc: str = ""
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -91,26 +96,13 @@ def parse_ovapi_time(
     return selected
 
 
-def parse_tpc_response(
-    payload: dict[str, Any],
-    *,
-    reference: datetime | None = None,
+def _is_stop_entry(value: Any) -> bool:
+    return isinstance(value, dict) and ("Passes" in value or "Stop" in value)
+
+
+def _parse_stop_entry(
+    tpc: str, stop_entry: dict[str, Any], reference: datetime | None
 ) -> tuple[str | None, list[Pass]]:
-    """Extract the stop name and all passes from a /tpc/<TPC> response.
-
-    The top-level key is the (dynamic) TimingPointCode, so the stop entry is
-    located by shape rather than by key. ``reference`` is the poll time and
-    disambiguates naive timestamps during the repeated DST hour when a journey
-    has no usable ``LastUpdateTimeStamp``.
-    """
-    stop_entry: dict[str, Any] | None = None
-    for value in payload.values():
-        if isinstance(value, dict) and ("Passes" in value or "Stop" in value):
-            stop_entry = value
-            break
-    if stop_entry is None:
-        raise ValueError("Unrecognized OVapi response: no TPC entry with Stop/Passes")
-
     stop = stop_entry.get("Stop") or {}
     stop_name = stop.get("TimingPointName")
 
@@ -142,9 +134,42 @@ def parse_tpc_response(
                 planned=parse_ovapi_time(planned_raw or expected_raw, reference=expected),
                 expected=expected,
                 status=status,
+                tpc=tpc,
             )
         )
     return stop_name, passes
+
+
+def parse_tpc_stops(
+    payload: dict[str, Any],
+    *,
+    reference: datetime | None = None,
+) -> dict[str, tuple[str | None, list[Pass]]]:
+    """Parse a /tpc/<TPC>[,<TPC>...] response into {tpc: (stop_name, passes)}.
+
+    ``reference`` is the poll time and disambiguates naive timestamps during
+    the repeated DST hour when a journey has no usable ``LastUpdateTimeStamp``.
+    """
+    stops = {
+        str(tpc): _parse_stop_entry(str(tpc), entry, reference)
+        for tpc, entry in payload.items()
+        if _is_stop_entry(entry)
+    }
+    if not stops:
+        raise ValueError("Unrecognized OVapi response: no TPC entry with Stop/Passes")
+    return stops
+
+
+def parse_tpc_response(
+    payload: dict[str, Any],
+    *,
+    reference: datetime | None = None,
+) -> tuple[str | None, list[Pass]]:
+    """Extract the stop name and all passes of the first stop in a response.
+
+    The top-level key is the (dynamic) TimingPointCode, so the stop entry is
+    located by shape rather than by key."""
+    return next(iter(parse_tpc_stops(payload, reference=reference).values()))
 
 
 def build_departures(
@@ -152,12 +177,17 @@ def build_departures(
     now: datetime,
     line_filter: tuple[str, ...] = (),
     limit: int = 0,
+    walk_minutes: int = 0,
+    stop_names: dict[str, str | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Filter, sort and shape passes into the /departures JSON records.
 
     Departures whose expected time is in the past (already left) are dropped,
     as are cancelled/passed trips. ``minutes_until`` is computed against
     ``now`` at request time, so it stays fresh between OVapi polls.
+
+    With ``walk_minutes`` each record also gets ``leave_in_minutes`` (when to
+    leave home to catch it) and ``reachable`` (whether that is still possible).
     """
     departures: list[dict[str, Any]] = []
     now_utc = _as_utc(now)
@@ -171,17 +201,50 @@ def build_departures(
             continue
         delay_minutes = round((expected_utc - _as_utc(p.planned)).total_seconds() / 60)
         minutes_until = int((expected_utc - now_utc).total_seconds() // 60)
-        departures.append(
-            {
-                "line": p.line,
-                "destination": p.destination,
-                "transport_type": p.transport_type,
-                "planned": p.planned.isoformat(),
-                "expected": p.expected.isoformat(),
-                "delay_minutes": delay_minutes,
-                "minutes_until": minutes_until,
-            }
-        )
+        record = {
+            "line": p.line,
+            "destination": p.destination,
+            "transport_type": p.transport_type,
+            "planned": p.planned.isoformat(),
+            "expected": p.expected.isoformat(),
+            "delay_minutes": delay_minutes,
+            "minutes_until": minutes_until,
+            "stop": p.tpc,
+            "stop_name": (stop_names or {}).get(p.tpc),
+        }
+        if walk_minutes:
+            record["leave_in_minutes"] = minutes_until - walk_minutes
+            record["reachable"] = minutes_until >= walk_minutes
+        departures.append(record)
         if limit and len(departures) >= limit:
             break
     return departures
+
+
+def build_cancelled(
+    passes: list[Pass],
+    now: datetime,
+    line_filter: tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
+    """Upcoming trips that OVapi reports as cancelled, by planned time.
+
+    Kept out of the departures list so templates that read departures[0]
+    keep showing the next bus that actually runs."""
+    now_utc = _as_utc(now)
+    cancelled: list[dict[str, Any]] = []
+    for p in sorted(passes, key=lambda item: _as_utc(item.planned)):
+        if p.status not in _CANCELLED_STATUSES:
+            continue
+        if _as_utc(p.planned) < now_utc:
+            continue
+        if line_filter and p.line not in line_filter:
+            continue
+        cancelled.append(
+            {
+                "line": p.line,
+                "destination": p.destination,
+                "planned": p.planned.isoformat(),
+                "stop": p.tpc,
+            }
+        )
+    return cancelled

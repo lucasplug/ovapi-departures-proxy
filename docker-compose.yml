@@ -30,6 +30,13 @@ services:
       LINE_FILTER: "385"
       # Maximum aantal vertrekken in /departures; 0 = onbeperkt
       LIMIT: "4"
+      # Looptijd naar de halte in minuten; 0 = uit
+      WALK_MINUTES: "0"
+      # Optioneel MQTT-push + Home Assistant Discovery: vul MQTT_HOST in om aan te zetten
+      MQTT_HOST: ""
+      MQTT_PORT: "1883"
+      MQTT_TOPIC_BASE: "ovapi"
+      HA_DISCOVERY: "true"
       TZ: "Europe/Amsterdam"
     ports:
       - "8001:8000"
